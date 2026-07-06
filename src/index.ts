@@ -304,10 +304,11 @@ export default class Anki2SyPlugin extends Plugin {
             const tags = record.tags?.length ? record.tags.join(", ") : "无";
             const preview = previews.get(record.noteId) || `Note ${record.noteId}`;
             const refs = backlinks.get(record.blockId) || [];
-            const refSummary = refs.length > 0
-                ? refs.slice(0, 3).map((ref) => ref.path || ref.content || ref.blockId).join("；")
+            const refDocs = this.summarizeReferenceDocs(refs);
+            const refSummary = refDocs.length > 0
+                ? refDocs.slice(0, 3).map((ref) => ref.count > 1 ? `${ref.name} x${ref.count}` : ref.name).join("；")
                 : "无";
-            const refSuffix = refs.length > 3 ? ` 等 ${refs.length} 处` : refs.length > 0 ? `（${refs.length} 处）` : "";
+            const refSuffix = refDocs.length > 3 ? ` 等 ${refDocs.length} 个文档` : refs.length > 0 ? `（${refs.length} 处引用）` : "";
             return `<div class="a2s-card-row" data-deck="${this.esc(deck)}" data-status="${this.esc(status)}" data-stage="${this.esc(stage)}">
                 <label class="a2s-card-select"><input type="checkbox" class="a2s-card-check" value="${record.noteId}"/></label>
                 <div class="a2s-card-main">
@@ -315,8 +316,8 @@ export default class Anki2SyPlugin extends Plugin {
                     <div class="a2s-card-meta">
                         <span>Note: ${record.noteId}</span>
                         <span>Deck: ${this.esc(deck)}</span>
-                        <span>Status: ${this.esc(status)}</span>
-                        <span>Stage: ${this.esc(stage)}</span>
+                        <span>状态: ${this.esc(this.statusLabel(status))}</span>
+                        <span>阶段: ${this.esc(this.stageLabel(stage))}</span>
                     </div>
                     <div class="a2s-card-meta">Tags: ${this.esc(tags)}</div>
                     <div class="a2s-card-refs">引用：${this.esc(refSummary)}${this.esc(refSuffix)}</div>
@@ -327,8 +328,8 @@ export default class Anki2SyPlugin extends Plugin {
         }).join("");
 
         const deckOptions = decks.map((deck) => `<option value="${this.esc(deck)}">${this.esc(deck)}</option>`).join("");
-        const statusOptions = statuses.map((status) => `<option value="${this.esc(status)}">${this.esc(status)}</option>`).join("");
-        const stageOptions = stages.map((stage) => `<option value="${this.esc(stage)}">${this.esc(stage)}</option>`).join("");
+        const statusOptions = statuses.map((status) => `<option value="${this.esc(status)}">${this.esc(this.statusLabel(status))}</option>`).join("");
+        const stageOptions = stages.map((stage) => `<option value="${this.esc(stage)}">${this.esc(this.stageLabel(stage))}</option>`).join("");
 
         const html = `
 <style>
@@ -464,8 +465,8 @@ export default class Anki2SyPlugin extends Plugin {
         return previews;
     }
 
-    private async loadCardBacklinks(blockIds: string[]): Promise<Map<string, { blockId: string; rootId: string; path: string; content: string }[]>> {
-        const backlinks = new Map<string, { blockId: string; rootId: string; path: string; content: string }[]>();
+    private async loadCardBacklinks(blockIds: string[]): Promise<Map<string, { blockId: string; rootId: string; path: string; content: string; docName: string }[]>> {
+        const backlinks = new Map<string, { blockId: string; rootId: string; path: string; content: string; docName: string }[]>();
         const ids = [...new Set(blockIds.filter(Boolean))];
         if (ids.length === 0) return backlinks;
 
@@ -473,10 +474,11 @@ export default class Anki2SyPlugin extends Plugin {
             const siyuan = new SiyuanApi(this.config.siyuanApiUrl, this.config.siyuanApiToken);
             const quotedIds = ids.map((id) => `'${id.replace(/'/g, "''")}'`).join(",");
             const rows = await siyuan.sqlQuery(
-                `SELECT def_block_id, block_id, root_id, path, content
-                 FROM refs
-                 WHERE def_block_id IN (${quotedIds})
-                 ORDER BY path, block_id`
+                `SELECT r.def_block_id, r.block_id, r.root_id, r.path, r.content, b.hpath AS root_hpath, b.content AS root_content
+                 FROM refs r
+                 LEFT JOIN blocks b ON r.root_id = b.id
+                 WHERE r.def_block_id IN (${quotedIds})
+                 ORDER BY b.hpath, r.path, r.block_id`
             );
             for (const row of rows) {
                 const targetId = String(row.def_block_id || "");
@@ -487,6 +489,7 @@ export default class Anki2SyPlugin extends Plugin {
                     rootId: String(row.root_id || ""),
                     path: String(row.path || ""),
                     content: String(row.content || ""),
+                    docName: this.formatReferenceDocName(String(row.root_hpath || ""), String(row.path || ""), String(row.root_content || "")),
                 });
             }
         } catch {
@@ -494,6 +497,52 @@ export default class Anki2SyPlugin extends Plugin {
         }
 
         return backlinks;
+    }
+
+    private summarizeReferenceDocs(refs: { docName: string }[]): { name: string; count: number }[] {
+        const countByName = new Map<string, number>();
+        for (const ref of refs) {
+            const name = ref.docName || "未知文档";
+            countByName.set(name, (countByName.get(name) || 0) + 1);
+        }
+        return [...countByName.entries()]
+            .map(([name, count]) => ({ name, count }))
+            .sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    private formatReferenceDocName(rootHPath: string, path: string, rootContent: string): string {
+        if (rootHPath) {
+            const parts = rootHPath.split("/").filter(Boolean);
+            if (parts.length > 0) return parts[parts.length - 1];
+        }
+        if (rootContent) return rootContent;
+        if (path) {
+            const filename = path.split("/").filter(Boolean).pop() || path;
+            return filename.replace(/\.sy$/i, "");
+        }
+        return "未知文档";
+    }
+
+    private stageLabel(stage: string): string {
+        const labels: Record<string, string> = {
+            inbox: "收件箱",
+            reviewed: "已读",
+            linked: "已引用",
+            evergreen: "永久笔记",
+            archived: "已归档",
+            extracted: "已提取",
+        };
+        return labels[stage] || stage;
+    }
+
+    private statusLabel(status: string): string {
+        const labels: Record<string, string> = {
+            synced: "已同步",
+            "changed-in-anki": "Anki 有更新",
+            "deleted-in-anki": "Anki 已删除",
+            conflict: "冲突",
+        };
+        return labels[status] || status;
     }
 
     private htmlToPlainText(html: string): string {
