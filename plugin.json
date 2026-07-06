@@ -1,0 +1,22 @@
+{
+  "name": "anki2sy",
+  "author": "carpe",
+  "url": "https://github.com/carpe/anki2sy",
+  "version": "0.1.0",
+  "minAppVersion": "3.2.1",
+  "backends": ["windows", "linux", "darwin"],
+  "frontends": ["desktop", "browser-desktop", "desktop-window"],
+  "displayName": {
+    "default": "Anki to SiYuan Sync",
+    "zh_CN": "Anki 同步到思源"
+  },
+  "description": {
+    "default": "Sync Anki flashcards to SiYuan Note via AnkiConnect",
+    "zh_CN": "通过 AnkiConnect 将 Anki 卡片同步到思源笔记"
+  },
+  "readme": {
+    "default": "README.md",
+    "zh_CN": "README.md"
+  },
+  "keywords": ["anki", "sync", "flashcard", "同步", "卡片"]
+}
