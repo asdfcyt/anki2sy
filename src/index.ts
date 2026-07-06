@@ -45,7 +45,7 @@ export default class Anki2SyPlugin extends Plugin {
 
         const topBarEl = this.addTopBar({
             icon: "iconAnkiSync",
-            title: "Anki ↔ 思源同步",
+            title: "Anki ⬌思源同步",
             position: "right",
             callback: () => {
                 if (this.isMobile) {
@@ -172,6 +172,12 @@ export default class Anki2SyPlugin extends Plugin {
         });
 
         menu.addItem({
+            icon: "iconList",
+            label: "卡片管理",
+            click: () => this.showCardManager(),
+        });
+
+        menu.addItem({
             icon: "iconSettings",
             label: "设置",
             click: () => this.showSettings(),
@@ -277,6 +283,233 @@ export default class Anki2SyPlugin extends Plugin {
         } catch (e) {
             showMessage(`定位 Anki 失败：${(e as Error).message}`, 4000, "error");
         }
+    }
+
+    // ========== 卡片管理 ==========
+
+    private async showCardManager() {
+        const records = Object.values(this.config.syncedNotes || {})
+            .filter((record) => record.noteId && record.blockId)
+            .sort((a, b) => (b.lastSyncAt || 0) - (a.lastSyncAt || 0));
+        const previews = await this.loadCardPreviews(records.map((record) => record.noteId));
+        const backlinks = await this.loadCardBacklinks(records.map((record) => record.blockId));
+        const decks = [...new Set(records.map((r) => r.deckName || "未记录"))].sort();
+        const statuses = [...new Set(records.map((r) => r.syncStatus || "synced"))].sort();
+        const stages = ["inbox", "reviewed", "linked", "evergreen", "archived"];
+
+        const rows = records.map((record) => {
+            const stage = record.stage || "inbox";
+            const status = record.syncStatus || "synced";
+            const deck = record.deckName || "未记录";
+            const tags = record.tags?.length ? record.tags.join(", ") : "无";
+            const preview = previews.get(record.noteId) || `Note ${record.noteId}`;
+            const refs = backlinks.get(record.blockId) || [];
+            const refSummary = refs.length > 0
+                ? refs.slice(0, 3).map((ref) => ref.path || ref.content || ref.blockId).join("；")
+                : "无";
+            const refSuffix = refs.length > 3 ? ` 等 ${refs.length} 处` : refs.length > 0 ? `（${refs.length} 处）` : "";
+            return `<div class="a2s-card-row" data-deck="${this.esc(deck)}" data-status="${this.esc(status)}" data-stage="${this.esc(stage)}">
+                <label class="a2s-card-select"><input type="checkbox" class="a2s-card-check" value="${record.noteId}"/></label>
+                <div class="a2s-card-main">
+                    <div class="a2s-card-title">${this.esc(preview)}</div>
+                    <div class="a2s-card-meta">
+                        <span>Note: ${record.noteId}</span>
+                        <span>Deck: ${this.esc(deck)}</span>
+                        <span>Status: ${this.esc(status)}</span>
+                        <span>Stage: ${this.esc(stage)}</span>
+                    </div>
+                    <div class="a2s-card-meta">Tags: ${this.esc(tags)}</div>
+                    <div class="a2s-card-refs">引用：${this.esc(refSummary)}${this.esc(refSuffix)}</div>
+                </div>
+                <button class="b3-button b3-button--outline a2s-card-open-anki" data-note-id="${record.noteId}">Anki</button>
+                <button class="b3-button b3-button--outline a2s-card-copy-ref" data-block-id="${this.esc(record.blockId)}">引用</button>
+            </div>`;
+        }).join("");
+
+        const deckOptions = decks.map((deck) => `<option value="${this.esc(deck)}">${this.esc(deck)}</option>`).join("");
+        const statusOptions = statuses.map((status) => `<option value="${this.esc(status)}">${this.esc(status)}</option>`).join("");
+        const stageOptions = stages.map((stage) => `<option value="${this.esc(stage)}">${this.esc(stage)}</option>`).join("");
+
+        const html = `
+<style>
+.a2s-card-manager { padding: 14px 16px; height: 100%; overflow: hidden; display: flex; flex-direction: column; gap: 10px; color: var(--b3-theme-on-background); }
+.a2s-card-toolbar { display: grid; grid-template-columns: 1fr 1fr 1fr auto auto; gap: 8px; align-items: center; }
+.a2s-card-toolbar .b3-select { min-width: 0; }
+.a2s-card-list { overflow-y: auto; border: 1px solid var(--b3-border-color); border-radius: 8px; }
+.a2s-card-row { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-bottom: 1px solid var(--b3-border-color); }
+.a2s-card-row:last-child { border-bottom: 0; }
+.a2s-card-row[hidden] { display: none; }
+.a2s-card-select { display: flex; align-items: center; }
+.a2s-card-main { min-width: 0; flex: 1; }
+.a2s-card-title { font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+.a2s-card-title { word-break: break-all; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.a2s-card-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--b3-theme-on-surface-light); line-height: 1.5; }
+.a2s-card-refs { margin-top: 2px; font-size: 11px; color: var(--b3-theme-on-surface-light); line-height: 1.5; word-break: break-all; }
+.a2s-card-empty { padding: 18px; color: var(--b3-theme-on-surface-light); font-size: 12px; text-align: center; }
+.a2s-card-actions { display: flex; gap: 8px; align-items: center; }
+.a2s-card-actions .b3-select { width: 120px; }
+</style>
+<div class="a2s-card-manager">
+    <div class="a2s-card-toolbar">
+        <select id="a2s-card-filter-deck" class="b3-select">
+            <option value="">全部 Deck</option>${deckOptions}
+        </select>
+        <select id="a2s-card-filter-status" class="b3-select">
+            <option value="">全部状态</option>${statusOptions}
+        </select>
+        <select id="a2s-card-filter-stage" class="b3-select">
+            <option value="">全部阶段</option>${stageOptions}
+        </select>
+        <label class="a2s-checkbox"><input id="a2s-card-check-all" type="checkbox"/>全选</label>
+        <div class="a2s-card-actions">
+            <select id="a2s-card-stage-target" class="b3-select">${stageOptions}</select>
+            <button id="a2s-card-apply-stage" class="b3-button">标记</button>
+        </div>
+    </div>
+    <div class="a2s-card-list">
+        ${rows || '<div class="a2s-card-empty">暂无已同步卡片</div>'}
+    </div>
+</div>`;
+
+        const dialog = new Dialog({
+            title: "卡片管理",
+            content: html,
+            width: this.isMobile ? "96vw" : "720px",
+            height: this.isMobile ? "86vh" : "560px",
+        });
+        this.bindCardManagerEvents(dialog);
+    }
+
+    private bindCardManagerEvents(dialog: Dialog) {
+        const el = dialog.element;
+        const applyFilters = () => {
+            const deck = (el.querySelector("#a2s-card-filter-deck") as HTMLSelectElement)?.value || "";
+            const status = (el.querySelector("#a2s-card-filter-status") as HTMLSelectElement)?.value || "";
+            const stage = (el.querySelector("#a2s-card-filter-stage") as HTMLSelectElement)?.value || "";
+            el.querySelectorAll(".a2s-card-row").forEach((row: HTMLElement) => {
+                const visible = (!deck || row.dataset.deck === deck)
+                    && (!status || row.dataset.status === status)
+                    && (!stage || row.dataset.stage === stage);
+                row.hidden = !visible;
+            });
+        };
+
+        ["#a2s-card-filter-deck", "#a2s-card-filter-status", "#a2s-card-filter-stage"].forEach((selector) => {
+            el.querySelector(selector)?.addEventListener("change", applyFilters);
+        });
+
+        el.querySelector("#a2s-card-check-all")?.addEventListener("change", (event) => {
+            const checked = (event.target as HTMLInputElement).checked;
+            el.querySelectorAll(".a2s-card-row:not([hidden]) .a2s-card-check").forEach((input: HTMLInputElement) => {
+                input.checked = checked;
+            });
+        });
+
+        el.querySelectorAll(".a2s-card-open-anki").forEach((button) => {
+            button.addEventListener("click", async () => {
+                const noteId = (button as HTMLElement).dataset.noteId;
+                if (noteId) await this.openAnkiNote(noteId);
+            });
+        });
+
+        el.querySelectorAll(".a2s-card-copy-ref").forEach((button) => {
+            button.addEventListener("click", async () => {
+                const blockId = (button as HTMLElement).dataset.blockId;
+                if (!blockId) return;
+                await navigator.clipboard.writeText(`((${blockId}))`);
+                showMessage("已复制块引用", 2000, "info");
+            });
+        });
+
+        el.querySelector("#a2s-card-apply-stage")?.addEventListener("click", async () => {
+            const stage = (el.querySelector("#a2s-card-stage-target") as HTMLSelectElement)?.value || "inbox";
+            const selected = [...el.querySelectorAll(".a2s-card-check:checked")] as HTMLInputElement[];
+            if (selected.length === 0) {
+                showMessage("请先选择卡片", 2000, "info");
+                return;
+            }
+            const siyuan = new SiyuanApi(this.config.siyuanApiUrl, this.config.siyuanApiToken);
+            for (const input of selected) {
+                const record = this.config.syncedNotes[input.value];
+                if (!record?.blockId) continue;
+                record.stage = stage as any;
+                await siyuan.setBlockAttrs(record.blockId, { "custom-anki-stage": stage });
+                const row = input.closest(".a2s-card-row") as HTMLElement | null;
+                if (row) row.dataset.stage = stage;
+            }
+            await this.saveConfig();
+            showMessage(`已标记 ${selected.length} 张卡片为 ${stage}`, 2500, "info");
+            dialog.destroy();
+            this.showCardManager();
+        });
+    }
+
+    private async loadCardPreviews(noteIds: number[]): Promise<Map<number, string>> {
+        const previews = new Map<number, string>();
+        if (noteIds.length === 0) return previews;
+
+        try {
+            const anki = new AnkiConnect(this.config.ankiConnectUrl);
+            const notes = await anki.notesInfo(noteIds);
+            for (const note of notes) {
+                const field = Object.values(note.fields || {})
+                    .sort((a, b) => a.order - b.order)[0];
+                const preview = field ? this.htmlToPlainText(field.value) : "";
+                if (preview) previews.set(note.noteId, preview);
+            }
+        } catch {
+            // Anki may be closed; fall back to Note IDs in the UI.
+        }
+
+        return previews;
+    }
+
+    private async loadCardBacklinks(blockIds: string[]): Promise<Map<string, { blockId: string; rootId: string; path: string; content: string }[]>> {
+        const backlinks = new Map<string, { blockId: string; rootId: string; path: string; content: string }[]>();
+        const ids = [...new Set(blockIds.filter(Boolean))];
+        if (ids.length === 0) return backlinks;
+
+        try {
+            const siyuan = new SiyuanApi(this.config.siyuanApiUrl, this.config.siyuanApiToken);
+            const quotedIds = ids.map((id) => `'${id.replace(/'/g, "''")}'`).join(",");
+            const rows = await siyuan.sqlQuery(
+                `SELECT def_block_id, block_id, root_id, path, content
+                 FROM refs
+                 WHERE def_block_id IN (${quotedIds})
+                 ORDER BY path, block_id`
+            );
+            for (const row of rows) {
+                const targetId = String(row.def_block_id || "");
+                if (!targetId) continue;
+                if (!backlinks.has(targetId)) backlinks.set(targetId, []);
+                backlinks.get(targetId)!.push({
+                    blockId: String(row.block_id || ""),
+                    rootId: String(row.root_id || ""),
+                    path: String(row.path || ""),
+                    content: String(row.content || ""),
+                });
+            }
+        } catch {
+            // The refs table may be unavailable while the workspace is indexing.
+        }
+
+        return backlinks;
+    }
+
+    private htmlToPlainText(html: string): string {
+        const text = html
+            .replace(/\{\{c\d+::([\s\S]*?)(?:::[\s\S]*?)?\}\}/g, "$1")
+            .replace(/<br\s*\/?>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/&nbsp;/g, " ")
+            .replace(/&amp;/g, "&")
+            .replace(/&lt;/g, "<")
+            .replace(/&gt;/g, ">")
+            .replace(/&quot;/g, "\"")
+            .replace(/&#039;/g, "'")
+            .replace(/\s+/g, " ")
+            .trim();
+        return text.length > 80 ? `${text.slice(0, 80)}...` : text;
     }
 
     // ========== 设置面板 ==========
@@ -511,10 +744,9 @@ export default class Anki2SyPlugin extends Plugin {
             return;
         }
         this.syncing = true;
-        showMessage("正在同步 Anki → 思源...", 2000, "info");
 
         try {
-            const engine = new SyncEngine(this.config, this.createProgressReporter("Anki → 思源"));
+            const engine = new SyncEngine(this.config);
             const conn = await engine.checkConnection();
             if (!conn.anki) {
                 showMessage("无法连接 Anki，请检查是否已启动", 4000, "error");
@@ -539,10 +771,9 @@ export default class Anki2SyPlugin extends Plugin {
             return;
         }
         this.syncing = true;
-        showMessage("正在导出 思源 → Anki...", 2000, "info");
 
         try {
-            const engine = new SyncEngine(this.config, this.createProgressReporter("思源 → Anki"));
+            const engine = new SyncEngine(this.config);
             const conn = await engine.checkConnection();
             if (!conn.anki) {
                 showMessage("无法连接 Anki，请检查是否已启动", 4000, "error");
@@ -567,10 +798,9 @@ export default class Anki2SyPlugin extends Plugin {
             return;
         }
         this.syncing = true;
-        showMessage("正在双向同步...", 2000, "info");
 
         try {
-            const engine = new SyncEngine(this.config, this.createProgressReporter("双向同步"));
+            const engine = new SyncEngine(this.config);
             const conn = await engine.checkConnection();
             if (!conn.anki) {
                 showMessage("无法连接 Anki，请检查是否已启动", 4000, "error");
