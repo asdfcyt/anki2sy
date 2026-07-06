@@ -22,6 +22,17 @@ export default class Anki2SyPlugin extends Plugin {
     private isMobile: boolean;
     private syncing = false;
     private lastResult: { direction: string; result: SyncResult; time: Date } | null = null;
+    private handleAnkiLinkClick = async (event: MouseEvent) => {
+        const trigger = this.findOpenAnkiTrigger(event);
+        if (!trigger) return;
+
+        event.preventDefault();
+        event.stopPropagation();
+
+        const noteId = trigger.dataset.noteId;
+        if (!noteId) return;
+        await this.openAnkiNote(noteId);
+    };
 
     async onload() {
         const frontEnd = getFrontend();
@@ -29,6 +40,8 @@ export default class Anki2SyPlugin extends Plugin {
 
         this.addIcons(SYNC_ICON);
         await this.loadConfig();
+        (window as any).__anki2sy_openNote = (noteId: string) => this.openAnkiNote(noteId);
+        document.addEventListener("click", this.handleAnkiLinkClick, true);
 
         const topBarEl = this.addTopBar({
             icon: "iconAnkiSync",
@@ -60,17 +73,64 @@ export default class Anki2SyPlugin extends Plugin {
             hotkey: "⇧⌘E",
             callback: () => this.doSyncSiyuanToAnki(),
         });
+
+        this.addCommand({
+            langKey: "syncBidirectional",
+            langText: "双向同步 Anki ↔ 思源",
+            callback: () => this.doSyncBidirectional(),
+        });
     }
 
     async onunload() {
+        document.removeEventListener("click", this.handleAnkiLinkClick, true);
+        delete (window as any).__anki2sy_openNote;
         await this.saveConfig();
     }
 
+    private findOpenAnkiTrigger(event: MouseEvent): HTMLElement | null {
+        const target = event.target as Element | null;
+        const direct = target?.closest?.(".anki2sy-open-anki[data-note-id]");
+        if (direct instanceof HTMLElement) return direct;
+
+        for (const item of event.composedPath()) {
+            if (item instanceof HTMLElement && item.matches(".anki2sy-open-anki[data-note-id]")) {
+                return item;
+            }
+        }
+        return null;
+    }
+
     private async loadConfig() {
-        const saved = await this.loadData(STORAGE_NAME);
+        const saved = await this.loadData(STORAGE_NAME) as Partial<PluginConfig> | null;
         this.config = { ...DEFAULT_CONFIG, ...saved };
         if (!this.config.syncedNotes) this.config.syncedNotes = {};
         if (!this.config.reverseSyncedBlocks) this.config.reverseSyncedBlocks = {};
+        this.migrateLegacyConfig(saved);
+    }
+
+    private migrateLegacyConfig(saved: Partial<PluginConfig> | null) {
+        if (saved?.siyuanApiUrl === "http://127.0.0.1:6806") {
+            this.config.siyuanApiUrl = DEFAULT_CONFIG.siyuanApiUrl;
+        }
+
+        if (saved?.targetDocPath === "/Anki同步") {
+            this.config.targetDocPath = DEFAULT_CONFIG.targetDocPath;
+            for (const record of Object.values(this.config.syncedNotes)) {
+                record.mod = 0;
+                record.renderHash = "";
+                record.syncStatus = "synced";
+            }
+        }
+
+        if (!saved?.bidirectionalTargetNotebook) {
+            this.config.bidirectionalTargetNotebook = this.config.targetNotebook;
+        }
+        if (!saved?.bidirectionalTargetDocPath) {
+            this.config.bidirectionalTargetDocPath = this.config.targetDocPath;
+        }
+        if (!saved?.bidirectionalDecks || saved.bidirectionalDecks.length === 0) {
+            this.config.bidirectionalDecks = [...this.config.syncDecks];
+        }
     }
 
     private async saveConfig() {
@@ -94,6 +154,12 @@ export default class Anki2SyPlugin extends Plugin {
             label: "思源 → Anki 导出",
             accelerator: "⇧⌘E",
             click: () => this.doSyncSiyuanToAnki(),
+        });
+
+        menu.addItem({
+            icon: "iconRefresh",
+            label: "双向同步",
+            click: () => this.doSyncBidirectional(),
         });
 
         menu.addSeparator();
@@ -132,12 +198,14 @@ export default class Anki2SyPlugin extends Plugin {
                     <div class="a2s-detail-empty">无</div>
                 </div>`;
             }
-            const rows = items.map((item) =>
-                `<div class="a2s-detail-row">
+            const rows = items.map((item) => {
+                const canOpenInAnki = /^\d+$/.test(item.id);
+                return `<div class="a2s-detail-row">
                     <svg class="a2s-detail-check"><use xlink:href="#iconCheck"></use></svg>
                     <span class="a2s-detail-label">${this.esc(item.label)}</span>
-                </div>`
-            ).join("");
+                    ${canOpenInAnki ? `<button class="b3-button b3-button--outline a2s-open-anki" data-note-id="${this.esc(item.id)}">定位</button>` : ""}
+                </div>`;
+            }).join("");
             return `<div class="a2s-detail-section">
                 <div class="a2s-detail-title">${svgIcon(icon)} ${title} (${items.length})</div>
                 ${rows}
@@ -165,6 +233,7 @@ export default class Anki2SyPlugin extends Plugin {
 .a2s-detail-row--err { color: #cf1322; padding-left: 22px; }
 .a2s-detail-check { width: 14px; height: 14px; flex-shrink: 0; color: #52c41a; }
 .a2s-detail-label { word-break: break-all; }
+.a2s-open-anki { margin-left: auto; padding: 2px 8px; font-size: 11px; line-height: 18px; min-width: 42px; }
 </style>
 <div class="a2s-details">
     <div class="a2s-detail-time">${direction} · ${time.toLocaleString()}</div>
@@ -181,12 +250,33 @@ export default class Anki2SyPlugin extends Plugin {
     ${errorSection}
 </div>`;
 
-        new Dialog({
+        const dialog = new Dialog({
             title: "同步详情",
             content: html,
             width: this.isMobile ? "92vw" : "480px",
             height: this.isMobile ? "80vh" : "440px",
         });
+        this.bindOpenAnkiEvents(dialog);
+    }
+
+    private bindOpenAnkiEvents(dialog: Dialog) {
+        dialog.element.querySelectorAll(".a2s-open-anki").forEach((button) => {
+            button.addEventListener("click", async () => {
+                const noteId = (button as HTMLElement).dataset.noteId;
+                if (!noteId) return;
+                await this.openAnkiNote(noteId);
+            });
+        });
+    }
+
+    private async openAnkiNote(noteId: string) {
+        try {
+            const anki = new AnkiConnect(this.config.ankiConnectUrl);
+            await anki.guiBrowse(`nid:${noteId}`);
+            showMessage(`已在 Anki 中定位 Note ${noteId}`, 2000, "info");
+        } catch (e) {
+            showMessage(`定位 Anki 失败：${(e as Error).message}`, 4000, "error");
+        }
     }
 
     // ========== 设置面板 ==========
@@ -229,10 +319,25 @@ export default class Anki2SyPlugin extends Plugin {
             return `<label class="a2s-checkbox"><input type="checkbox" class="anki2sy-deck" value="${this.esc(name)}" ${checked}/><span>${this.esc(name)}</span></label>`;
         }).join("");
 
+        const bidirectionalDecks = this.config.bidirectionalDecks?.length
+            ? this.config.bidirectionalDecks
+            : this.config.syncDecks;
+        const bidirectionalDeckCheckboxes = deckNames.map((name) => {
+            const checked = bidirectionalDecks.includes(name) ? "checked" : "";
+            return `<label class="a2s-checkbox"><input type="checkbox" class="anki2sy-bidirectional-deck" value="${this.esc(name)}" ${checked}/><span>${this.esc(name)}</span></label>`;
+        }).join("");
+
         const notebookOpts = notebooks.map((nb) => {
             const sel = nb.id === this.config.targetNotebook ? "selected" : "";
             return `<option value="${nb.id}" ${sel}>${this.esc(nb.name)}</option>`;
         }).join("");
+
+        const bidirectionalNotebook = this.config.bidirectionalTargetNotebook || this.config.targetNotebook;
+        const bidirectionalNotebookOpts = notebooks.map((nb) => {
+            const sel = nb.id === bidirectionalNotebook ? "selected" : "";
+            return `<option value="${nb.id}" ${sel}>${this.esc(nb.name)}</option>`;
+        }).join("");
+        const bidirectionalDocPath = this.config.bidirectionalTargetDocPath || this.config.targetDocPath;
 
         const deckOpts = deckNames.map((d) => {
             const sel = d === this.config.reverseTargetDeck ? "selected" : "";
@@ -303,6 +408,33 @@ export default class Anki2SyPlugin extends Plugin {
     </details>
 
     <details class="a2s-section" open>
+        <summary class="a2s-section-header"><span class="a2s-arrow">▶</span> 双向同步绑定</summary>
+        <div class="a2s-section-body">
+            <div class="a2s-field">
+                <label class="a2s-label">绑定思源笔记本</label>
+                <select id="anki2sy-bidirectional-notebook" class="b3-select fn__block">
+                    <option value="">沿用 Anki → 思源目标笔记本</option>${bidirectionalNotebookOpts}
+                </select>
+            </div>
+            <div class="a2s-field">
+                <label class="a2s-label">绑定思源文档路径</label>
+                <input id="anki2sy-bidirectional-doc-path" class="b3-text-field fn__block" value="${this.esc(bidirectionalDocPath)}"/>
+                <div class="a2s-hint">双向同步只回写这个文档内带有 Anki Note ID 的同步块</div>
+            </div>
+            <div class="a2s-field">
+                <label class="a2s-label">绑定 Anki 牌组</label>
+                <div class="a2s-deck-list">
+                    ${bidirectionalDeckCheckboxes || '<span style="color:var(--b3-theme-on-surface-light)">请先连接 Anki</span>'}
+                </div>
+                <div class="a2s-hint">双向同步范围：这些牌组 ↔ 上方思源文档</div>
+            </div>
+            <div class="a2s-tip">
+                双向同步会先将思源同步块中的字段内容回写到原 Anki Note，再拉取 Anki 端变化。两侧同时修改时会标记冲突，不会静默覆盖。
+            </div>
+        </div>
+    </details>
+
+    <details class="a2s-section" open>
         <summary class="a2s-section-header"><span class="a2s-arrow">▶</span> 思源 → Anki</summary>
         <div class="a2s-section-body">
             <div class="a2s-field">
@@ -339,12 +471,20 @@ export default class Anki2SyPlugin extends Plugin {
         this.config.targetNotebook = val("anki2sy-notebook") || this.config.targetNotebook;
         this.config.targetDocPath = val("anki2sy-doc-path") || this.config.targetDocPath;
         this.config.reverseTargetDeck = val("anki2sy-reverse-deck") || this.config.reverseTargetDeck;
+        this.config.bidirectionalTargetNotebook = val("anki2sy-bidirectional-notebook") || this.config.targetNotebook;
+        this.config.bidirectionalTargetDocPath = val("anki2sy-bidirectional-doc-path") || this.config.targetDocPath;
 
         const decks: string[] = [];
         el.querySelectorAll(".anki2sy-deck").forEach((cb: HTMLInputElement) => {
             if (cb.checked) decks.push(cb.value);
         });
         this.config.syncDecks = decks;
+
+        const bidirectionalDecks: string[] = [];
+        el.querySelectorAll(".anki2sy-bidirectional-deck").forEach((cb: HTMLInputElement) => {
+            if (cb.checked) bidirectionalDecks.push(cb.value);
+        });
+        this.config.bidirectionalDecks = bidirectionalDecks.length > 0 ? bidirectionalDecks : decks;
     }
 
     // ========== 同步执行 ==========
@@ -359,6 +499,12 @@ export default class Anki2SyPlugin extends Plugin {
         return parts.length > 0 ? parts.join("，") : "无需操作";
     }
 
+    private createProgressReporter(prefix: string) {
+        return (msg: string) => {
+            showMessage(`${prefix}：${msg}`, 2500, "info");
+        };
+    }
+
     private async doSyncAnkiToSiyuan() {
         if (this.syncing) {
             showMessage("正在同步中，请稍候", 2000, "info");
@@ -368,7 +514,7 @@ export default class Anki2SyPlugin extends Plugin {
         showMessage("正在同步 Anki → 思源...", 2000, "info");
 
         try {
-            const engine = new SyncEngine(this.config);
+            const engine = new SyncEngine(this.config, this.createProgressReporter("Anki → 思源"));
             const conn = await engine.checkConnection();
             if (!conn.anki) {
                 showMessage("无法连接 Anki，请检查是否已启动", 4000, "error");
@@ -396,7 +542,7 @@ export default class Anki2SyPlugin extends Plugin {
         showMessage("正在导出 思源 → Anki...", 2000, "info");
 
         try {
-            const engine = new SyncEngine(this.config);
+            const engine = new SyncEngine(this.config, this.createProgressReporter("思源 → Anki"));
             const conn = await engine.checkConnection();
             if (!conn.anki) {
                 showMessage("无法连接 Anki，请检查是否已启动", 4000, "error");
@@ -410,6 +556,34 @@ export default class Anki2SyPlugin extends Plugin {
             showMessage(`思源 → Anki：${this.formatSummary(result)}`, 4000, result.errors.length > 0 ? "error" : "info");
         } catch (e) {
             showMessage(`导出失败：${(e as Error).message}`, 5000, "error");
+        } finally {
+            this.syncing = false;
+        }
+    }
+
+    private async doSyncBidirectional() {
+        if (this.syncing) {
+            showMessage("正在同步中，请稍候", 2000, "info");
+            return;
+        }
+        this.syncing = true;
+        showMessage("正在双向同步...", 2000, "info");
+
+        try {
+            const engine = new SyncEngine(this.config, this.createProgressReporter("双向同步"));
+            const conn = await engine.checkConnection();
+            if (!conn.anki) {
+                showMessage("无法连接 Anki，请检查是否已启动", 4000, "error");
+                return;
+            }
+
+            const result = await engine.syncBidirectional();
+            await this.saveConfig();
+
+            this.lastResult = { direction: "双向同步", result, time: new Date() };
+            showMessage(`双向同步：${this.formatSummary(result)}`, 4000, result.errors.length > 0 ? "error" : "info");
+        } catch (e) {
+            showMessage(`双向同步失败：${(e as Error).message}`, 5000, "error");
         } finally {
             this.syncing = false;
         }

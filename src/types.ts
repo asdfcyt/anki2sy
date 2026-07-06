@@ -30,6 +30,9 @@ export interface PluginConfig {
     targetNotebook: string;
     targetDocPath: string;
     syncDecks: string[];
+    bidirectionalTargetNotebook: string;
+    bidirectionalTargetDocPath: string;
+    bidirectionalDecks: string[];
     lastSyncTime: number;
     syncedNotes: Record<string, SyncedNoteRecord>;
     reverseTargetDeck: string;
@@ -42,6 +45,16 @@ export interface SyncedNoteRecord {
     blockId: string;
     mod: number;
     modelName: string;
+    cardIds?: number[];
+    deckName?: string;
+    tags?: string[];
+    sourceHash?: string;
+    renderHash?: string;
+    siyuanFieldHash?: string;
+    renderVersion?: number;
+    syncStatus?: "synced" | "changed-in-anki" | "deleted-in-anki" | "conflict";
+    stage?: "inbox" | "extracted" | "linked" | "evergreen" | "archived";
+    lastSyncAt?: number;
 }
 
 export interface ReverseSyncedRecord {
@@ -52,11 +65,14 @@ export interface ReverseSyncedRecord {
 
 export const DEFAULT_CONFIG: PluginConfig = {
     ankiConnectUrl: "http://127.0.0.1:8765",
-    siyuanApiUrl: "http://127.0.0.1:6806",
+    siyuanApiUrl: "http://localhost:6806",
     siyuanApiToken: "",
     targetNotebook: "",
-    targetDocPath: "/Anki同步",
+    targetDocPath: "/Anki Cards/Inbox",
     syncDecks: [],
+    bidirectionalTargetNotebook: "",
+    bidirectionalTargetDocPath: "",
+    bidirectionalDecks: [],
     lastSyncTime: 0,
     syncedNotes: {},
     reverseTargetDeck: "SiYuan",

@@ -76,11 +76,10 @@ export class AnkiConnect {
     }
 
     async getDecksForNotes(noteIds: number[]): Promise<Record<number, string>> {
-        const cardsForNotes = await this.invoke<number[][]>("cardsToNotes", {
-            notes: noteIds,
-        });
-
-        const allCardIds = noteIds.flatMap((_, i) => cardsForNotes[i] || []);
+        const query = noteIds.map((id) => `nid:${id}`).join(" OR ");
+        const allCardIds = query
+            ? await this.invoke<number[]>("findCards", { query })
+            : [];
         if (allCardIds.length === 0) return {};
 
         const cardsInfo = await this.invoke<any[]>("cardsInfo", {
@@ -94,6 +93,10 @@ export class AnkiConnect {
             }
         }
         return noteDecks;
+    }
+
+    async guiBrowse(query: string): Promise<number[]> {
+        return this.invoke<number[]>("guiBrowse", { query });
     }
 
     async findNotesInDeck(deckName: string): Promise<number[]> {

@@ -24,6 +24,8 @@ export interface SyncResult {
 export type ProgressCallback = (msg: string) => void;
 
 export class SyncEngine {
+    private static readonly ANKI_TO_SIYUAN_RENDER_VERSION = 9;
+
     private anki: AnkiConnect;
     private siyuan: SiyuanApi;
     private config: PluginConfig;
@@ -48,6 +50,27 @@ export class SyncEngine {
         return { anki: ankiOk, siyuan: siyuanOk };
     }
 
+    async syncBidirectional(): Promise<SyncResult> {
+        const originalBinding = {
+            targetNotebook: this.config.targetNotebook,
+            targetDocPath: this.config.targetDocPath,
+            syncDecks: this.config.syncDecks,
+        };
+
+        this.applyBidirectionalBinding();
+        try {
+            this.onProgress("双向同步 1/2：检查思源改动并回写 Anki...");
+            const siyuanToAnki = await this.syncSyncedSiyuanBlocksToAnki();
+            this.onProgress("双向同步 2/2：检查 Anki 改动并更新思源...");
+            const ankiToSiyuan = await this.syncAnkiToSiyuan();
+            return this.mergeResults(siyuanToAnki, ankiToSiyuan);
+        } finally {
+            this.config.targetNotebook = originalBinding.targetNotebook;
+            this.config.targetDocPath = originalBinding.targetDocPath;
+            this.config.syncDecks = originalBinding.syncDecks;
+        }
+    }
+
     // ========== Anki → SiYuan ==========
 
     async syncAnkiToSiyuan(): Promise<SyncResult> {
@@ -66,10 +89,19 @@ export class SyncEngine {
         this.onProgress("🔍 正在扫描 Anki 牌组...");
         const noteIds = await this.anki.findNotesInDecks(syncDecks);
         if (noteIds.length === 0) {
+            await this.markDeletedNotes([], result);
+            this.config.lastSyncTime = this.nowSeconds();
             this.onProgress("📭 所选牌组中暂无卡片");
             return result;
         }
         this.onProgress(`📚 发现 ${noteIds.length} 张卡片，对比变更中...`);
+
+        let docId = await this.siyuan.findDocByPath(targetNotebook, targetDocPath);
+        if (!docId) {
+            this.onProgress("📄 正在创建目标文档...");
+            docId = await this.siyuan.createDocWithMd(targetNotebook, targetDocPath, "");
+        }
+        await this.hydrateSyncedRecordsFromDoc(docId);
 
         const modTimes = await this.anki.notesModTime(noteIds);
         const modTimeMap = new Map<number, number>();
@@ -87,7 +119,7 @@ export class SyncEngine {
 
             if (!record) {
                 toSync.push(noteId);
-            } else if (record.mod < currentMod) {
+            } else if (record.mod < currentMod || record.renderVersion !== SyncEngine.ANKI_TO_SIYUAN_RENDER_VERSION) {
                 toUpdate.push(noteId);
             } else {
                 result.skipped++;
@@ -95,7 +127,11 @@ export class SyncEngine {
         }
 
         if (toSync.length === 0 && toUpdate.length === 0) {
-            this.onProgress("✅ 所有卡片已是最新，无需同步");
+            await this.markDeletedNotes(noteIds, result);
+            if (result.deleted === 0) {
+                this.onProgress("✅ 所有卡片已是最新，无需同步");
+            }
+            this.config.lastSyncTime = this.nowSeconds();
             return result;
         }
 
@@ -106,12 +142,7 @@ export class SyncEngine {
         for (const note of notesInfo) {
             notesMap.set(note.noteId, note);
         }
-
-        let docId = await this.siyuan.findDocByPath(targetNotebook, targetDocPath);
-        if (!docId) {
-            this.onProgress("📄 正在创建目标文档...");
-            docId = await this.siyuan.createDocWithMd(targetNotebook, targetDocPath, "");
-        }
+        const deckMap = await this.anki.getDecksForNotes(allIds);
 
         for (let i = 0; i < toSync.length; i++) {
             const noteId = toSync[i];
@@ -121,12 +152,28 @@ export class SyncEngine {
                 this.onProgress(`📥 新增 (${i + 1}/${toSync.length}) ${preview}`);
                 if (!note) continue;
 
-                const headingBlockId = await this.insertCard(docId, note);
+                const deckName = deckMap[noteId] || "";
+                const sourceHash = this.buildSourceHash(note, deckName);
+                const headingBlockId = await this.insertCard(docId, note, deckName, sourceHash, "synced");
+                const renderHash = headingBlockId
+                    ? await this.collectCardRenderHash(docId, headingBlockId)
+                    : this.hashString(this.noteToMarkdown(note, deckName));
+                const siyuanFieldHash = this.buildNoteMarkdownFieldsHash(note);
                 this.config.syncedNotes[String(noteId)] = {
                     noteId,
                     blockId: headingBlockId,
                     mod: modTimeMap.get(noteId) || 0,
                     modelName: note.modelName,
+                    cardIds: note.cards,
+                    deckName,
+                    tags: note.tags,
+                    sourceHash,
+                    renderHash,
+                    siyuanFieldHash,
+                    renderVersion: SyncEngine.ANKI_TO_SIYUAN_RENDER_VERSION,
+                    syncStatus: "synced",
+                    stage: "inbox",
+                    lastSyncAt: this.nowSeconds(),
                 };
                 result.added++;
                 result.addedItems.push({ label: preview || String(noteId), id: String(noteId) });
@@ -145,21 +192,98 @@ export class SyncEngine {
 
                 const record = this.config.syncedNotes[String(noteId)];
                 if (!record?.blockId) {
-                    const headingBlockId = await this.insertCard(docId, note);
+                    const deckName = deckMap[noteId] || "";
+                    const sourceHash = this.buildSourceHash(note, deckName);
+                    const headingBlockId = await this.insertCard(docId, note, deckName, sourceHash, "synced");
+                    const renderHash = headingBlockId
+                        ? await this.collectCardRenderHash(docId, headingBlockId)
+                        : this.hashString(this.noteToMarkdown(note, deckName));
+                    const siyuanFieldHash = this.buildNoteMarkdownFieldsHash(note);
                     this.config.syncedNotes[String(noteId)] = {
                         noteId,
                         blockId: headingBlockId,
                         mod: modTimeMap.get(noteId) || 0,
                         modelName: note.modelName,
+                        cardIds: note.cards,
+                        deckName,
+                        tags: note.tags,
+                        sourceHash,
+                        renderHash,
+                        siyuanFieldHash,
+                        renderVersion: SyncEngine.ANKI_TO_SIYUAN_RENDER_VERSION,
+                        syncStatus: "synced",
+                        stage: "inbox",
+                        lastSyncAt: this.nowSeconds(),
                     };
                     result.added++;
                     result.addedItems.push({ label: preview || String(noteId), id: String(noteId) });
                     continue;
                 }
 
-                await this.updateCard(docId, record.blockId, note);
+                const deckName = deckMap[noteId] || record.deckName || "";
+                const sourceHash = this.buildSourceHash(note, deckName);
+                if (!(await this.isBlockInDoc(docId, record.blockId))) {
+                    const headingBlockId = await this.insertCard(docId, note, deckName, sourceHash, "synced");
+                    const renderHash = headingBlockId
+                        ? await this.collectCardRenderHash(docId, headingBlockId)
+                        : this.hashString(this.noteToMarkdown(note, deckName));
+                    const siyuanFieldHash = this.buildNoteMarkdownFieldsHash(note);
+                    this.config.syncedNotes[String(noteId)] = {
+                        noteId,
+                        blockId: headingBlockId,
+                        mod: modTimeMap.get(noteId) || 0,
+                        modelName: note.modelName,
+                        cardIds: note.cards,
+                        deckName,
+                        tags: note.tags,
+                        sourceHash,
+                        renderHash,
+                        siyuanFieldHash,
+                        renderVersion: SyncEngine.ANKI_TO_SIYUAN_RENDER_VERSION,
+                        syncStatus: "synced",
+                        stage: record.stage || "inbox",
+                        lastSyncAt: this.nowSeconds(),
+                    };
+                    result.added++;
+                    result.addedItems.push({ label: preview || String(noteId), id: String(noteId) });
+                    continue;
+                }
+
+                const expectedFieldHash = record.siyuanFieldHash || this.buildNoteMarkdownFieldsHash(note);
+                if (expectedFieldHash) {
+                    const currentMarkdownFields = await this.extractSyncedMarkdownFieldsFromSiyuan(record.blockId, note);
+                    const currentFieldHash = this.buildMarkdownFieldsHash(currentMarkdownFields);
+                    if (currentFieldHash && currentFieldHash !== expectedFieldHash) {
+                        await this.siyuan.setBlockAttrs(record.blockId, this.buildSyncAttrs(
+                            note,
+                            deckName,
+                            sourceHash,
+                            await this.collectCardRenderHash(docId, record.blockId),
+                            "conflict",
+                            record.stage || "inbox",
+                            currentFieldHash
+                        ));
+                        record.syncStatus = "conflict";
+                        record.lastSyncAt = this.nowSeconds();
+                        result.errors.push(`NoteID ${noteId} 的思源同步块疑似被手动修改，已标记冲突`);
+                        continue;
+                    }
+                }
+
+                await this.updateCard(docId, record.blockId, note, deckName, sourceHash, "changed-in-anki", record.stage || "inbox");
+                const renderHash = await this.collectCardRenderHash(docId, record.blockId);
                 record.mod = modTimeMap.get(noteId) || 0;
                 record.modelName = note.modelName;
+                record.cardIds = note.cards;
+                record.deckName = deckName;
+                record.tags = note.tags;
+                record.sourceHash = sourceHash;
+                record.renderHash = renderHash;
+                record.siyuanFieldHash = this.buildNoteMarkdownFieldsHash(note);
+                record.renderVersion = SyncEngine.ANKI_TO_SIYUAN_RENDER_VERSION;
+                record.syncStatus = "changed-in-anki";
+                record.stage = record.stage || "inbox";
+                record.lastSyncAt = this.nowSeconds();
                 result.updated++;
                 result.updatedItems.push({ label: preview || String(noteId), id: String(noteId) });
             } catch (e) {
@@ -167,29 +291,238 @@ export class SyncEngine {
             }
         }
 
-        const ankiNoteIdSet = new Set(noteIds.map(String));
-        for (const [key, record] of Object.entries(this.config.syncedNotes)) {
-            if (!ankiNoteIdSet.has(key)) {
-                result.deleted++;
-                const label = `NoteID ${key}`;
-                result.deletedItems.push({ label, id: key });
-                if (record.blockId) {
-                    try {
-                        await this.siyuan.setBlockAttrs(record.blockId, {
-                            "custom-anki-deleted": "true",
-                        });
-                    } catch { /* block may no longer exist */ }
-                }
-                delete this.config.syncedNotes[key];
-            }
-        }
+        await this.markDeletedNotes(noteIds, result);
 
-        this.config.lastSyncTime = Math.floor(Date.now() / 1000);
+        this.config.lastSyncTime = this.nowSeconds();
         return result;
     }
 
-    private async insertCard(docId: string, note: AnkiNoteInfo): Promise<string> {
-        const markdown = this.noteToMarkdown(note);
+    private async markDeletedNotes(currentNoteIds: number[], result: SyncResult): Promise<void> {
+        const ankiNoteIdSet = new Set(currentNoteIds.map(String));
+        for (const [key, record] of Object.entries(this.config.syncedNotes)) {
+            if (ankiNoteIdSet.has(key) || record.syncStatus === "deleted-in-anki") continue;
+            if (record.deckName && !this.config.syncDecks.includes(record.deckName)) continue;
+
+            const stillExists = await this.anki.findNotes(`nid:${key}`)
+                .then((ids) => ids.length > 0)
+                .catch(() => true);
+            if (stillExists) {
+                result.skipped++;
+                continue;
+            }
+
+            result.deleted++;
+            const label = `NoteID ${key}`;
+            result.deletedItems.push({ label, id: key });
+            if (record.blockId) {
+                try {
+                    await this.siyuan.setBlockAttrs(record.blockId, {
+                        "custom-anki-deleted": "true",
+                        "custom-anki-sync-status": "deleted-in-anki",
+                        "custom-anki-last-sync-at": String(this.nowSeconds()),
+                    });
+                } catch { /* block may no longer exist */ }
+            }
+            record.syncStatus = "deleted-in-anki";
+            record.lastSyncAt = this.nowSeconds();
+        }
+    }
+
+    private applyBidirectionalBinding(): void {
+        const notebook = this.config.bidirectionalTargetNotebook || this.config.targetNotebook;
+        const docPath = this.config.bidirectionalTargetDocPath || this.config.targetDocPath;
+        const decks = this.config.bidirectionalDecks?.length
+            ? this.config.bidirectionalDecks
+            : this.config.syncDecks;
+
+        this.config.targetNotebook = notebook;
+        this.config.targetDocPath = docPath;
+        this.config.syncDecks = decks;
+    }
+
+    private async hydrateSyncedRecordsFromDoc(docId: string): Promise<void> {
+        const rows = await this.siyuan.sqlQuery(
+            `SELECT a.block_id, a.value, b.updated, b.created
+             FROM attributes a
+             JOIN blocks b ON a.block_id = b.id
+             WHERE a.name='custom-anki-note-id'
+               AND a.value != ''
+               AND b.root_id='${docId}'
+             ORDER BY b.updated, b.created, a.block_id`
+        );
+
+        const latestByNoteId = new Map<string, { blockId: string; updated?: string; created?: string }>();
+        for (const row of rows) {
+            const noteId = String(row.value || "").trim();
+            if (!noteId) continue;
+            latestByNoteId.set(noteId, {
+                blockId: row.block_id,
+                updated: row.updated,
+                created: row.created,
+            });
+        }
+
+        for (const [noteId, info] of latestByNoteId) {
+            const existing = this.config.syncedNotes[noteId];
+            if (existing?.blockId === info.blockId) continue;
+            this.config.syncedNotes[noteId] = {
+                noteId: Number(noteId),
+                blockId: info.blockId,
+                mod: existing?.mod || 0,
+                modelName: existing?.modelName || "",
+                cardIds: existing?.cardIds,
+                deckName: existing?.deckName,
+                tags: existing?.tags,
+                sourceHash: existing?.sourceHash,
+                renderHash: existing?.renderHash,
+                siyuanFieldHash: existing?.siyuanFieldHash,
+                renderVersion: existing?.renderVersion,
+                syncStatus: existing?.syncStatus || "synced",
+                stage: existing?.stage || "inbox",
+                lastSyncAt: existing?.lastSyncAt,
+            };
+        }
+    }
+
+    private async syncSyncedSiyuanBlocksToAnki(): Promise<SyncResult> {
+        const result: SyncResult = { added: 0, updated: 0, skipped: 0, deleted: 0, errors: [], addedItems: [], updatedItems: [], deletedItems: [] };
+        const { targetNotebook, targetDocPath } = this.config;
+        if (!targetNotebook) {
+            result.errors.push("未配置目标笔记本");
+            return result;
+        }
+
+        const docId = await this.siyuan.findDocByPath(targetNotebook, targetDocPath);
+        if (!docId) return result;
+        await this.hydrateSyncedRecordsFromDoc(docId);
+
+        const records = Object.entries(this.config.syncedNotes)
+            .filter(([, record]) => record.blockId && record.syncStatus !== "deleted-in-anki");
+        if (records.length === 0) return result;
+
+        this.onProgress(`找到 ${records.length} 个思源同步块，正在检查字段改动...`);
+        const noteIds = records.map(([noteId]) => Number(noteId)).filter((noteId) => Number.isFinite(noteId));
+        const modTimes = await this.anki.notesModTime(noteIds);
+        const modTimeMap = new Map<number, number>();
+        for (const mt of modTimes) {
+            modTimeMap.set(mt.noteId, mt.mod);
+        }
+
+        const noteInfos = await this.anki.notesInfo(noteIds);
+        const noteMap = new Map<number, AnkiNoteInfo>();
+        for (const note of noteInfos) {
+            if (note?.noteId) noteMap.set(note.noteId, note);
+        }
+        const deckMap = await this.anki.getDecksForNotes(noteIds);
+
+        for (let i = 0; i < records.length; i++) {
+            const [noteIdText, record] = records[i];
+            const noteId = Number(noteIdText);
+            try {
+                this.onProgress(`检查思源改动 (${i + 1}/${records.length}) Note ${noteIdText}`);
+                const note = noteMap.get(noteId);
+                if (!note) {
+                    result.skipped++;
+                    continue;
+                }
+                const noteDeckName = deckMap[noteId] || record.deckName || "";
+                if (this.config.syncDecks.length > 0 && noteDeckName && !this.config.syncDecks.includes(noteDeckName)) {
+                    result.skipped++;
+                    continue;
+                }
+                if (!(await this.isBlockInDoc(docId, record.blockId))) {
+                    result.skipped++;
+                    continue;
+                }
+
+                const currentMarkdownFields = await this.extractSyncedMarkdownFieldsFromSiyuan(record.blockId, note);
+                const currentFieldHash = this.buildMarkdownFieldsHash(currentMarkdownFields);
+                const expectedFieldHash = record.siyuanFieldHash || this.buildNoteMarkdownFieldsHash(note);
+                if (!currentFieldHash || currentFieldHash === expectedFieldHash) {
+                    if (!record.siyuanFieldHash) {
+                        record.siyuanFieldHash = currentFieldHash;
+                    }
+                    result.skipped++;
+                    continue;
+                }
+
+                const currentMod = modTimeMap.get(noteId) || 0;
+                const ankiChanged = Boolean(record.mod && currentMod > record.mod);
+                if (ankiChanged) {
+                    await this.siyuan.setBlockAttrs(record.blockId, {
+                        "custom-anki-sync-status": "conflict",
+                        "custom-anki-siyuan-field-hash": currentFieldHash,
+                        "custom-anki-last-sync-at": String(this.nowSeconds()),
+                    });
+                    record.syncStatus = "conflict";
+                    record.lastSyncAt = this.nowSeconds();
+                    result.errors.push(`NoteID ${noteId} 在 Anki 和思源两侧都有修改，已标记冲突`);
+                    continue;
+                }
+
+                const fields = this.markdownFieldsToAnkiHtml(currentMarkdownFields, note.modelName);
+                if (Object.keys(fields).length === 0) {
+                    result.skipped++;
+                    continue;
+                }
+
+                await this.anki.updateNoteFields(noteId, fields);
+                this.onProgress(`已回写 Anki Note ${noteId}`);
+
+                const updatedMod = await this.anki.notesModTime([noteId])
+                    .then((items) => items[0]?.mod || currentMod)
+                    .catch(() => currentMod);
+                const updatedNote = await this.anki.notesInfo([noteId])
+                    .then((items) => items[0] || note)
+                    .catch(() => note);
+                const deckName = noteDeckName;
+                const sourceHash = this.buildSourceHash(updatedNote, deckName);
+
+                record.mod = updatedMod;
+                record.modelName = updatedNote.modelName;
+                record.cardIds = updatedNote.cards;
+                record.deckName = deckName;
+                record.tags = updatedNote.tags;
+                record.sourceHash = sourceHash;
+                record.siyuanFieldHash = currentFieldHash;
+                record.renderHash = await this.collectCardRenderHash(docId, record.blockId);
+                record.renderVersion = SyncEngine.ANKI_TO_SIYUAN_RENDER_VERSION;
+                record.syncStatus = "synced";
+                record.lastSyncAt = this.nowSeconds();
+
+                await this.siyuan.setBlockAttrs(record.blockId, this.buildSyncAttrs(
+                    updatedNote,
+                    deckName,
+                    sourceHash,
+                    record.renderHash,
+                    "synced",
+                    record.stage || "inbox",
+                    currentFieldHash
+                ));
+
+                result.updated++;
+                result.updatedItems.push({ label: this.getPreviewText(updatedNote) || String(noteId), id: String(noteId) });
+            } catch (e) {
+                result.errors.push(`回写 NoteID ${noteIdText} 失败: ${(e as Error).message}`);
+            }
+        }
+
+        return result;
+    }
+
+    private async isBlockInDoc(docId: string, blockId: string): Promise<boolean> {
+        const blockInfo = await this.siyuan.getBlockInfo(blockId);
+        return blockInfo?.root_id === docId;
+    }
+
+    private async insertCard(
+        docId: string,
+        note: AnkiNoteInfo,
+        deckName: string,
+        sourceHash: string,
+        status: "synced" | "changed-in-anki" | "deleted-in-anki" | "conflict"
+    ): Promise<string> {
+        const markdown = this.noteToMarkdown(note, deckName);
         const blockResult = await this.siyuan.appendBlock("markdown", markdown, docId);
 
         let headingBlockId = "";
@@ -198,17 +531,36 @@ export class SyncEngine {
         }
 
         if (headingBlockId) {
-            await this.siyuan.setBlockAttrs(headingBlockId, {
-                "custom-anki-note-id": String(note.noteId),
-                "custom-anki-model": note.modelName,
-                fold: "1",
-            });
+            await this.siyuan.insertBlock(
+                "dom",
+                this.buildAnkiButtonDom(note.noteId),
+                undefined,
+                headingBlockId
+            );
+
+            const renderHash = await this.collectCardRenderHash(docId, headingBlockId);
+            await this.siyuan.setBlockAttrs(headingBlockId, this.buildSyncAttrs(
+                note,
+                deckName,
+                sourceHash,
+                renderHash,
+                status,
+                "inbox"
+            ));
         }
 
         return headingBlockId;
     }
 
-    private async updateCard(docId: string, headingBlockId: string, note: AnkiNoteInfo) {
+    private async updateCard(
+        docId: string,
+        headingBlockId: string,
+        note: AnkiNoteInfo,
+        deckName: string,
+        sourceHash: string,
+        status: "synced" | "changed-in-anki" | "deleted-in-anki" | "conflict",
+        stage: "inbox" | "extracted" | "linked" | "evergreen" | "archived"
+    ) {
         const blockExists = await this.siyuan.getBlockInfo(headingBlockId);
         if (!blockExists) {
             throw new Error(`块 ${headingBlockId} 已不存在`);
@@ -216,74 +568,214 @@ export class SyncEngine {
 
         const childBlocks = await this.siyuan.getChildBlocks(docId);
         const headingIdx = childBlocks.findIndex((b) => b.id === headingBlockId);
-        if (headingIdx === -1) {
-            throw new Error(`块 ${headingBlockId} 不在文档中`);
-        }
-
-        const blockIdsToDelete: string[] = [];
-        for (let i = headingIdx + 1; i < childBlocks.length; i++) {
-            const block = childBlocks[i];
-            if (block.type === "NodeHeading" || block.type === "NodeThematicBreak") {
-                if (block.type === "NodeThematicBreak") {
-                    blockIdsToDelete.push(block.id);
+        if (headingIdx !== -1) {
+            const blockIdsToDelete: string[] = [];
+            for (let i = headingIdx + 1; i < childBlocks.length; i++) {
+                const block = childBlocks[i];
+                const isNextCard = block.type === "h" || block.type === "b";
+                const isSeparator = block.type === "tb";
+                if (isNextCard || isSeparator) {
+                    if (isSeparator) blockIdsToDelete.push(block.id);
+                    break;
                 }
-                break;
+                blockIdsToDelete.push(block.id);
             }
-            blockIdsToDelete.push(block.id);
+
+            for (const bid of blockIdsToDelete.reverse()) {
+                await this.siyuan.deleteBlock(bid);
+            }
         }
 
-        for (const bid of blockIdsToDelete.reverse()) {
-            await this.siyuan.deleteBlock(bid);
-        }
+        await this.siyuan.updateBlock("markdown", this.noteToMarkdown(note, deckName, status), headingBlockId);
 
-        const fields = Object.entries(note.fields).sort(([, a], [, b]) => a.order - b.order);
-        const frontText = fields.length > 0 ? this.htmlToMarkdown(fields[0][1].value).trim() : "";
-        const headingMd = `## ${frontText || `Anki Note ${note.noteId}`}`;
-        await this.siyuan.updateBlock("markdown", headingMd, headingBlockId);
+        await this.siyuan.insertBlock(
+            "dom",
+            this.buildAnkiButtonDom(note.noteId),
+            undefined,
+            headingBlockId
+        );
 
-        await this.siyuan.setBlockAttrs(headingBlockId, {
-            "custom-anki-note-id": String(note.noteId),
-            "custom-anki-model": note.modelName,
-            fold: "1",
-        });
-
-        const contentMd = this.buildContentMarkdown(note);
-        if (contentMd) {
-            await this.siyuan.insertBlock("markdown", contentMd, undefined, headingBlockId);
-        }
+        const renderHash = await this.collectCardRenderHash(docId, headingBlockId);
+        await this.siyuan.setBlockAttrs(headingBlockId, this.buildSyncAttrs(
+            note,
+            deckName,
+            sourceHash,
+            renderHash,
+            status,
+            stage
+        ));
     }
 
-    private noteToMarkdown(note: AnkiNoteInfo): string {
+    private noteToMarkdown(
+        note: AnkiNoteInfo,
+        deckName = "",
+        status: "synced" | "changed-in-anki" | "deleted-in-anki" | "conflict" = "synced"
+    ): string {
         const fields = Object.entries(note.fields).sort(([, a], [, b]) => a.order - b.order);
         if (fields.length === 0) return "";
 
-        const frontText = this.htmlToMarkdown(fields[0][1].value).trim();
-        const title = frontText || `Anki Note ${note.noteId}`;
-        let md = `## ${title}\n\n`;
+        let md = `> **Anki Card** \`nid:${note.noteId}\`\n>\n`;
         md += this.buildContentMarkdown(note);
+        md += this.buildMetaMarkdown(note, deckName, status);
         md += "---\n";
         return md;
     }
 
     private buildContentMarkdown(note: AnkiNoteInfo): string {
         const fields = Object.entries(note.fields).sort(([, a], [, b]) => a.order - b.order);
-        const backFields = fields.slice(1);
         let md = "";
 
-        for (const [fieldName, fieldData] of backFields) {
+        for (const [fieldName, fieldData] of fields) {
             const content = this.htmlToMarkdown(fieldData.value).trim();
             if (!content) continue;
-            if (backFields.length > 1) {
-                md += `**${fieldName}**\n\n`;
-            }
-            md += `${content}\n\n`;
-        }
-
-        if (note.tags.length > 0) {
-            md += `> Tags: ${note.tags.map((t) => `#${t}#`).join(" ")}\n\n`;
+            md += `> **${fieldName}**\n>\n`;
+            md += `${this.quoteMarkdown(content)}\n>\n`;
         }
 
         return md;
+    }
+
+    private buildMetaMarkdown(
+        note: AnkiNoteInfo,
+        deckName: string,
+        status: string
+    ): string {
+        const cardIds = note.cards.join(", ");
+        const parts: string[] = [];
+        if (cardIds) parts.push(`\`cid:${cardIds}\``);
+        if (deckName) parts.push(`Deck: ${deckName}`);
+        parts.push(`Status: ${status}`);
+        if (note.tags.length > 0) {
+            parts.push(`Tags: ${note.tags.map((t) => `#${t}#`).join(" ")}`);
+        }
+        return `> ${parts.join(" · ")}\n\n`;
+    }
+
+    private buildAnkiButtonDom(noteId: number): string {
+        const onclick = `(window.__anki2sy_openNote||window.parent.__anki2sy_openNote||window.top.__anki2sy_openNote)('${noteId}')`;
+        const htmlContent = `<div class="anki2sy-open-anki" data-note-id="${noteId}" onclick="${onclick}" `
+            + `style="cursor:pointer;display:inline-block;padding:2px 10px;border-radius:4px;`
+            + `font-size:12px;color:var(--b3-theme-primary);border:1px solid var(--b3-theme-primary-light);`
+            + `margin-bottom:4px;user-select:none;">📎 在 Anki 中定位</div>`;
+        const escaped = htmlContent
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+        return `<div data-type="NodeHTMLBlock" data-subtype="block">`
+            + `<div class="protyle-icons">`
+            + `<span class="protyle-icon protyle-icon--first protyle-action__edit"><svg><use xlink:href="#iconEdit"></use></svg></span>`
+            + `<span class="protyle-icon protyle-action__menu protyle-icon--last"><svg><use xlink:href="#iconMore"></use></svg></span>`
+            + `</div>`
+            + `<div><protyle-html data-content="${escaped}"></protyle-html></div>`
+            + `<div class="protyle-attr" contenteditable="false"></div>`
+            + `</div>`;
+    }
+
+    private quoteMarkdown(markdown: string): string {
+        return markdown
+            .split("\n")
+            .map((line) => line ? `> ${line}` : ">")
+            .join("\n");
+    }
+
+    private async extractSyncedMarkdownFieldsFromSiyuan(
+        blockId: string,
+        note: AnkiNoteInfo
+    ): Promise<Record<string, string>> {
+        const kd = await this.siyuan.getBlockKramdown(blockId);
+        const cleaned = this.cleanKramdown(kd?.kramdown || "");
+        const fieldNames = Object.keys(note.fields);
+        const fieldNameSet = new Set(fieldNames);
+        const sections: Record<string, string[]> = {};
+        let currentField = "";
+
+        for (const rawLine of cleaned.split("\n")) {
+            const line = rawLine.replace(/^>\s?/, "").trimEnd();
+            const trimmed = line.trim();
+            const headerMatch = trimmed.match(/^\*\*(.+?)\*\*$/);
+
+            if (headerMatch && fieldNameSet.has(headerMatch[1])) {
+                currentField = headerMatch[1];
+                sections[currentField] = [];
+                continue;
+            }
+
+            if (!currentField) continue;
+            if (this.isSyncedMetaLine(trimmed)) continue;
+
+            sections[currentField].push(line);
+        }
+
+        const fields: Record<string, string> = {};
+        for (const fieldName of fieldNames) {
+            if (!(fieldName in sections)) continue;
+            fields[fieldName] = sections[fieldName].join("\n").trim();
+        }
+        return fields;
+    }
+
+    private markdownFieldsToAnkiHtml(
+        fields: Record<string, string>,
+        modelName: string
+    ): Record<string, string> {
+        return Object.fromEntries(
+            Object.entries(fields).map(([fieldName, markdown]) => [
+                fieldName,
+                this.markdownToAnkiHtml(markdown, modelName),
+            ])
+        );
+    }
+
+    private buildNoteMarkdownFieldsHash(note: AnkiNoteInfo): string {
+        const fields = Object.fromEntries(
+            Object.entries(note.fields)
+                .sort(([, a], [, b]) => a.order - b.order)
+                .map(([name, field]) => [name, this.htmlToMarkdown(field.value).trim()])
+        );
+        return this.buildMarkdownFieldsHash(fields);
+    }
+
+    private buildMarkdownFieldsHash(fields: Record<string, string>): string {
+        const normalized = Object.entries(fields)
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([name, value]) => [name, value.replace(/\r\n/g, "\n").trim()]);
+        return this.hashString(JSON.stringify(normalized));
+    }
+
+    private isSyncedMetaLine(line: string): boolean {
+        if (!line) return false;
+        if (line.includes("`cid:")) return true;
+        if (line.includes("Deck:") && line.includes("Status:")) return true;
+        if (line.startsWith("Deck:") || line.startsWith("Status:") || line.startsWith("Tags:")) return true;
+        return false;
+    }
+
+    private markdownToAnkiHtml(markdown: string, modelName: string): string {
+        let html = markdown;
+        if (modelName.toLowerCase().includes("cloze")) {
+            html = this.markToCloze(html);
+            html = html.replace(/\*\*\[([\s\S]*?)\]\*\*\s+\*\(([\s\S]*?)\)\*/g, "{{c1::$1::$2}}");
+            html = html.replace(/\*\*\[([\s\S]*?)\]\*\*/g, "{{c1::$1}}");
+        }
+
+        html = this.escapeHtml(html);
+        html = html.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, `<img src="$2" alt="$1">`);
+        html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, `<a href="$2">$1</a>`);
+        html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+        html = html.replace(/\*\*([\s\S]*?)\*\*/g, "<strong>$1</strong>");
+        html = html.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+        html = html.replace(/~~([\s\S]*?)~~/g, "<s>$1</s>");
+        html = html.replace(/\n/g, "<br>");
+        return html;
+    }
+
+    private escapeHtml(text: string): string {
+        return text
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
     }
 
     private getPreviewText(note: AnkiNoteInfo): string {
@@ -291,6 +783,96 @@ export class SyncEngine {
         if (fields.length === 0) return "";
         const raw = fields[0][1].value.replace(/<[^>]+>/g, "").replace(/&[^;]+;/g, " ").trim();
         return raw.length > 30 ? raw.slice(0, 30) + "…" : raw;
+    }
+
+    private buildSourceHash(note: AnkiNoteInfo, deckName: string): string {
+        const fields = Object.entries(note.fields)
+            .sort(([, a], [, b]) => a.order - b.order)
+            .map(([name, field]) => [name, field.order, field.value]);
+        return this.hashString(JSON.stringify({
+            noteId: note.noteId,
+            modelName: note.modelName,
+            deckName,
+            fields,
+            tags: [...note.tags].sort(),
+            cards: [...note.cards].sort((a, b) => a - b),
+        }));
+    }
+
+    private buildSyncAttrs(
+        note: AnkiNoteInfo,
+        deckName: string,
+        sourceHash: string,
+        renderHash: string,
+        status: "synced" | "changed-in-anki" | "deleted-in-anki" | "conflict",
+        stage: "inbox" | "extracted" | "linked" | "evergreen" | "archived",
+        siyuanFieldHash = this.buildNoteMarkdownFieldsHash(note)
+    ): Record<string, string> {
+        return {
+            "custom-anki-note-id": String(note.noteId),
+            "custom-anki-card-ids": note.cards.join(","),
+            "custom-anki-deck": deckName,
+            "custom-anki-model": note.modelName,
+            "custom-anki-tags": note.tags.join(","),
+            "custom-anki-mod": String(note.mod || 0),
+            "custom-anki-source-hash": sourceHash,
+            "custom-anki-render-hash": renderHash,
+            "custom-anki-siyuan-field-hash": siyuanFieldHash,
+            "custom-anki-render-version": String(SyncEngine.ANKI_TO_SIYUAN_RENDER_VERSION),
+            "custom-anki-sync-status": status,
+            "custom-anki-last-sync-at": String(this.nowSeconds()),
+            "custom-anki-stage": stage,
+            "custom-anki-deleted": status === "deleted-in-anki" ? "true" : "false",
+            fold: "0",
+        };
+    }
+
+    private async collectCardRenderHash(docId: string, headingBlockId: string): Promise<string> {
+        const childBlocks = await this.siyuan.getChildBlocks(docId);
+        const headingIdx = childBlocks.findIndex((b) => b.id === headingBlockId);
+        if (headingIdx === -1) {
+            try {
+                const kd = await this.siyuan.getBlockKramdown(headingBlockId);
+                return this.hashString(this.cleanKramdown(kd?.kramdown || ""));
+            } catch {
+                return "";
+            }
+        }
+
+        const parts: string[] = [];
+        for (let i = headingIdx; i < childBlocks.length; i++) {
+            const block = childBlocks[i];
+            if (i > headingIdx && (block.type === "h" || block.type === "b")) break;
+
+            try {
+                const kd = await this.siyuan.getBlockKramdown(block.id);
+                const cleaned = this.cleanKramdown(kd?.kramdown || "");
+                if (cleaned) parts.push(cleaned);
+            } catch { /* ignore missing blocks */ }
+
+            if (i > headingIdx && block.type === "tb") break;
+        }
+
+        return this.hashString(parts.join("\n\n"));
+    }
+
+    private nowSeconds(): number {
+        return Math.floor(Date.now() / 1000);
+    }
+
+    private mergeResults(...results: SyncResult[]): SyncResult {
+        const merged: SyncResult = { added: 0, updated: 0, skipped: 0, deleted: 0, errors: [], addedItems: [], updatedItems: [], deletedItems: [] };
+        for (const result of results) {
+            merged.added += result.added;
+            merged.updated += result.updated;
+            merged.skipped += result.skipped;
+            merged.deleted += result.deleted;
+            merged.errors.push(...result.errors);
+            merged.addedItems.push(...result.addedItems);
+            merged.updatedItems.push(...result.updatedItems);
+            merged.deletedItems.push(...result.deletedItems);
+        }
+        return merged;
     }
 
     // ========== Anki 模型管理 ==========
@@ -572,7 +1154,7 @@ mark { background: #fff3a8; padding: 0 2px; border-radius: 2px; }
         if (headingIdx !== -1) {
             for (let i = headingIdx + 1; i < childBlocks.length; i++) {
                 const b = childBlocks[i];
-                if (b.type === "NodeHeading" || b.type === "NodeThematicBreak") break;
+                if (b.type === "h" || b.type === "b" || b.type === "tb") break;
                 if (taggedIdSet && taggedIdSet.has(b.id)) continue;
                 try {
                     const kd = await this.siyuan.getBlockKramdown(b.id);
